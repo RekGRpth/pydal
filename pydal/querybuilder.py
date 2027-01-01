@@ -153,7 +153,7 @@ class QueryBuilder:
         self.table = table
         # Either override all fields or none.
         if field_aliases:
-            self.fields = {k: table[v] for k, v in field_aliases.items()}
+            self.fields = {k.lower(): table[v] for k, v in field_aliases.items()}
         else:
             self.fields = {f.name.lower(): f for f in table if f.readable}
         if token_aliases is None:
@@ -165,11 +165,14 @@ class QueryBuilder:
         # Build token-driven regexes once per instance.
         self.re_not = re.compile(r"^(" + "|".join(self.tokens_not) + r")(\W.*)$")
         # Reverse-sort so longest tokens are tried first in the
-        # alternation (so ``is null`` matches before ``is``).
+        # alternation (so ``is null`` matches before ``is``). A token that
+        # ends with a letter must not be followed by one, or the value in
+        # ``is india`` would be split into ``is in`` and ``dia``.
         self.re_op = re.compile(
             "^("
             + "|".join(
-                t.replace(" ", r"\s+") for t in sorted(self.tokens_ops, reverse=True)
+                t.replace(" ", r"\s+") + (r"(?!\w)" if t[-1:].isalnum() else "")
+                for t in sorted(self.tokens_ops, reverse=True)
             )
             + r")\s*(.*)$"
         )
@@ -277,7 +280,7 @@ class QueryBuilder:
                     raise QueryParseError(
                         f"Unable to parse {token}, expected a field name"
                     )
-                field = self.fields[token]
+                field = self.fields[token.lower()]
                 is_text = field.type in ("string", "text", "blob")
                 has_contains = is_text or field.type.startswith("list:")
                 token, text = next(text, self.re_op)

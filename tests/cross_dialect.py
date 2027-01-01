@@ -155,6 +155,32 @@ class TestCrossDialectSQLGeneration(unittest.TestCase):
                 finally:
                     self._close(db)
 
+    def test_empty_insert_on_mysql(self):
+        from pydal.compilers import SQLCompiler
+
+        # MySQL has no ``DEFAULT VALUES``, and ``VALUES (DEFAULT)`` only fits
+        # a table with one column.
+        db = _make_db_with_dialect(dict(self.dialects)["mysql"])
+        self.addCleanup(self._close, db)
+        expected = "INSERT INTO `person` () VALUES ();"
+        with self.subTest(path="legacy"):
+            self.assertEqual(db.person._insert(), expected)
+        db._adapter.compiler = SQLCompiler(db._adapter)
+        with self.subTest(path="compiler"):
+            self.assertEqual(db.person._insert(), expected)
+
+    def test_empty_insert_on_cubrid(self):
+        from pydal.backend_base import dialects
+        from pydal.backends.mysql import Cubrid
+        from pydal.compilers import SQLCompiler
+
+        # CUBRID takes ``DEFAULT VALUES`` and rejects MySQL's ``() VALUES ()``.
+        dialect_cls = type(dialects.get_for(Cubrid.__new__(Cubrid)))
+        db = _make_db_with_dialect(dialect_cls)
+        self.addCleanup(self._close, db)
+        db._adapter.compiler = SQLCompiler(db._adapter)
+        self.assertEqual(db.person._insert(), "INSERT INTO `person` DEFAULT VALUES;")
+
     def test_update_for_every_dialect(self):
         for label, dialect_cls in self.dialects:
             with self.subTest(dialect=label):
@@ -290,6 +316,52 @@ class TestCompilerNamesTablesItHasNotLoaded(unittest.TestCase):
         sql = db(db.parent.id == db.child.parent_id)._select(db.parent.name)
         self.assertIn("FROM `parent`, real_child WHERE", sql)
         self.assertNotIn('"', sql)
+
+
+@unittest.skipIf(IS_NOSQL, "SQL-only")
+class TestMySQLCompiler(unittest.TestCase):
+    """
+    MySQL reads ``||`` as a logical OR and has no ``EXTRACT(epoch ...)``,
+    so the compiler picked for the MySQL adapter must render ``CONCAT``
+    and ``UNIX_TIMESTAMP``, as ``MySQLDialect`` does.
+    """
+
+    def setUp(self):
+        from pydal.backends.mysql import MySQL, MySQLDialect
+        from pydal.compilers import compilers
+
+        self.db = DAL("sqlite:memory", migrate=False)
+        self.addCleanup(self.db.close)
+        adapter = self.db._adapter
+        adapter.dialect = MySQLDialect(adapter)
+        # The compiler class a real MySQL connection gets, without a server.
+        compiler_class = type(compilers.get_for(MySQL.__new__(MySQL)))
+        adapter.compiler = compiler_class(adapter)
+        self.db.define_table(
+            "t", Field("name"), Field("n", "integer"), Field("ts", "datetime")
+        )
+
+    def test_string_concatenation(self):
+        t = self.db.t
+        self.assertEqual(
+            self.db(t.name + "x" == "ax")._select(t.name + "x"),
+            "SELECT CONCAT(`t`.`name`,'x') FROM `t` "
+            "WHERE (CONCAT(`t`.`name`,'x') = 'ax');",
+        )
+        self.assertEqual(
+            self.db(t.id == 1)._update(name=t.name + "x"),
+            "UPDATE `t` SET `name`=CONCAT(`t`.`name`,'x') WHERE (`t`.`id` = 1);",
+        )
+
+    def test_numeric_addition_is_unchanged(self):
+        t = self.db.t
+        self.assertIn("(`t`.`n` + 1)", self.db(t.id == 1)._select(t.n + 1))
+
+    def test_epoch(self):
+        t = self.db.t
+        self.assertIn(
+            "UNIX_TIMESTAMP(`t`.`ts`)", self.db(t.id == 1)._select(t.ts.epoch())
+        )
 
 
 @unittest.skipIf(IS_NOSQL, "SQL-only")

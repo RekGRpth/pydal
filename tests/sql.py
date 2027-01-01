@@ -14,7 +14,8 @@ from unittest import skipIf
 from pydal import DAL, Field
 from io import BytesIO, StringIO
 from pydal.utils import to_bytes
-from pydal.helpers.classes import SQLALL, OpRow
+from pydal.helpers.classes import SQLALL, OpRow, SQLCustomType
+from pydal.helpers.methods import smart_query
 from pydal.objects import Expression, Row, Table
 
 from ._adapt import (
@@ -1090,6 +1091,51 @@ class TestBelongs(DALtest):
             2,
         )
 
+    def testBelongsWithNull(self):
+        db = self.connect()
+        db.define_table("tt", Field("aa", "integer"))
+
+        for value in (1, 2, 3, None):
+            db.tt.insert(aa=value)
+
+        cases = [
+            ((1, None), True, [1, None]),
+            ((None, 1), True, [1, None]),
+            ((1, 1, None, None), True, [1, None]),
+            ((None,), True, [None]),
+            ((1, None), False, [1]),
+            ((3, 1, 1), False, [1, 3]),
+            ((), False, []),
+        ]
+
+        for values, null, expected in cases:
+            with self.subTest(values=values, null=null):
+                rows = db(
+                    db.tt.aa.belongs(values, null=null)
+                ).select(orderby=db.tt.id)
+                self.assertEqual([row.aa for row in rows], expected)
+
+    def testBelongsWithReferenceAndNull(self):
+        db = self.connect()
+        db.define_table("parent", Field("name"))
+        db.define_table("child", Field("parent_id", "reference parent"))
+
+        parent_id = db.parent.insert(name="parent")
+
+        db.child.insert(parent_id=parent_id)
+        db.child.insert(parent_id=None)
+
+        reference = db(db.child.parent_id != None).select().first().parent_id
+
+        self.assertEqual(
+            db(db.child.parent_id.belongs([reference, None], null=True)).count(),
+            2,
+        )
+        self.assertEqual(
+            db(db.child.parent_id.belongs([reference, None], null=False)).count(),
+            1,
+        )
+
 
 class TestContains(DALtest):
     def testRun(self):
@@ -1324,6 +1370,23 @@ class TestDatetime(DALtest):
         db.tt.insert(aa=t0)
         self.assertEqual(db().select(db.tt.aa)[0].aa, t0)
 
+    @unittest.skipIf(IS_ORACLE, "pure TIME types without dates are not possible in Oracle")
+    def testTimeParts(self):
+        db = self.connect()
+        db.define_table("tt", Field("aa", "time"))
+        db.tt.insert(aa=datetime.time(10, 30, 55))
+        db.tt.insert(aa=datetime.time(0, 5, 0))
+        db.tt.insert(aa=None)
+        self.assertEqual(db(db.tt.aa.hour() == 10).count(), 1)
+        self.assertEqual(db(db.tt.aa.minutes() < 30).count(), 1)
+        self.assertEqual(db(db.tt.aa.seconds() >= 0).count(), 2)
+        parts = (db.tt.aa.hour(), db.tt.aa.minutes(), db.tt.aa.seconds())
+        rows = db(db.tt).select(*parts, orderby=db.tt.id)
+        self.assertEqual(
+            [[row[part] for part in parts] for row in rows],
+            [[10, 30, 55], [0, 5, 0], [None, None, None]],
+        )
+
 
 class TestExpressions(DALtest):
     @unittest.skipIf(IS_POSTGRESQL, "PG8000 does not like these")
@@ -1504,6 +1567,29 @@ class TestExpressions(DALtest):
 
 
 class TestTableAliasing(DALtest):
+    def test_virtual_fields_on_alias(self):
+        db = self.connect()
+        person = db.define_table("person", Field("name"))
+        person.upper_name = Field.Virtual(lambda row: row.person.name.upper())
+        person.lower_name = Field.Lazy(lambda row: row.person.name.lower())
+        first = person.insert(name="Alice")
+        second = person.insert(name="Bob")
+        other = person.with_alias("other_person")
+
+        row = db(other.id == second).select(other.ALL).first()
+        self.assertEqual(row.upper_name, "BOB")
+        self.assertEqual(row.lower_name(), "bob")
+        self.assertNotIn("person", row)
+        self.assertNotIn("upper_name", db(other.id == second).select(other.id).first())
+
+        joined = db(person.id == first).select(
+            person.ALL, other.ALL, left=other.on(other.id == second)
+        ).first()
+        self.assertEqual(joined.person.upper_name, "ALICE")
+        self.assertEqual(joined.other_person.upper_name, "BOB")
+        self.assertEqual(joined.person.lower_name(), "alice")
+        self.assertEqual(joined.other_person.lower_name(), "bob")
+
     def testRun(self):
         db = self.connect()
         db.define_table("t1", Field("aa"))
@@ -2129,6 +2215,42 @@ class TestCommonFilters(DALtest):
         db.t2._common_filter = None
         self.assertEqual(db(db.t2).count(), 3)
 
+    def testIgnoreInJoins(self):
+        db = self.connect()
+        db.define_table(
+            "t1", Field("aa", "integer"), common_filter=lambda q: db.t1.aa > 1
+        )
+        db.define_table(
+            "t2",
+            Field("aa", "integer"),
+            Field("b", db.t1),
+            common_filter=lambda q: db.t2.aa < 6,
+        )
+        i1 = db.t1.insert(aa=1)
+        i2 = db.t1.insert(aa=2)
+        db.t1.insert(aa=3)
+        db.t2.insert(aa=4, b=i1)
+        db.t2.insert(aa=5, b=i2)
+        db.t2.insert(aa=6, b=i2)
+        t3 = db.t1.with_alias("t3")
+        on_t2 = db.t2.on(db.t2.b == db.t1.id)
+        on_t3 = t3.on(t3.id == db.t2.b)
+
+        def rows(ignore, **joins):
+            dbset = db(db.t1, ignore_common_filters=ignore)
+            return len(dbset.select(db.t1.id, db.t2.id, **joins))
+
+        for joins, filtered, ignored in (
+            (dict(left=on_t2), 2, 4),
+            (dict(left=[on_t2]), 2, 4),
+            (dict(join=on_t2), 1, 3),
+            (dict(join=on_t2, left=on_t3), 1, 3),
+        ):
+            self.assertEqual(rows(False, **joins), filtered)
+            self.assertEqual(rows(True, **joins), ignored)
+            # the joins themselves are left alone
+            self.assertEqual(rows(False, **joins), filtered)
+
 
 class TestDateAndTimes(DALtest):
     def testRun(self):
@@ -2190,6 +2312,25 @@ class TestDateAndTimes(DALtest):
 
 
 class TestImportExportFields(DALtest):
+    def test_blob_round_trip(self):
+        db = self.connect()
+        db.define_table("tt", Field("aa", "blob"))
+        values = ["caf\u00e9", b"\x00\xff", None]
+        for value in values:
+            db.tt.insert(aa=value)
+
+        stream = StringIO()
+        db.export_to_csv_file(stream)
+        self.assertIn("Y2Fmw6k=", stream.getvalue())
+        self.assertIn("AP8=", stream.getvalue())
+        db(db.tt).delete()
+        stream.seek(0)
+        db.import_from_csv_file(stream)
+        rows = db(db.tt).select(orderby=db.tt.id)
+        self.assertEqual(
+            [to_bytes(row.aa) for row in rows], [to_bytes(value) for value in values]
+        )
+
     def testRun(self):
         db = self.connect()
         db.define_table("person", Field("name"))
@@ -3523,6 +3664,78 @@ class TestSQLCustomType(DALtest):
         # r_id=t1.insert(cdata="car")
         # row=db(t1.id == r_id).select(t1.ALL).first()
         # self.assertEqual(row['cdata'], "'car'")
+
+    def testValuesAreQuoted(self):
+        # Values used with a custom type must not reach the SQL unquoted.
+        db = self.connect()
+        types = db._adapter.types
+        string = types["string"] % {"length": 256}
+        attacks = ("x' OR '1'='1", "'x' OR 1=1", "1 OR 1=1", ["x] OR 1=1 --"])
+        for name, custom in (
+            ("t0", SQLCustomType(type="string", native=string)),
+            ("t1", SQLCustomType(type="string", native=string, encoder=str)),
+            ("t2", SQLCustomType(type="double", native=string)),
+            ("t3", SQLCustomType(type="blob", native=string, encoder=lambda x: x)),
+        ):
+            table = db.define_table(name, Field("aa", custom))
+            aa = table.aa
+            table.insert(aa="a")
+            table.insert(aa="b")
+            for attack in attacks:
+                quoted = db._adapter.adapt(str(attack))
+                for query in (
+                    aa == attack,
+                    aa != attack,
+                    aa < attack,
+                    aa <= attack,
+                    aa > attack,
+                    aa >= attack,
+                    aa.belongs([attack]),
+                    aa.coalesce(attack) == "a",
+                    aa.lower() == attack,
+                    aa + attack == "a",
+                ):
+                    self.assertIn(quoted, db(query)._select(table.id))
+                self.assertEqual(db(aa == attack).count(), 0)
+                self.assertEqual(db(aa.belongs([attack])).count(), 0)
+                self.assertEqual(db(aa == attack).delete(), 0)
+                rid = table.insert(aa=attack)
+                self.assertEqual(table[rid].aa, str(attack))
+                self.assertEqual(db(aa == attack).count(), 1)
+                db(table.id == rid).update(aa=attack)
+                self.assertEqual(table[rid].aa, str(attack))
+                table[rid].delete_record()
+
+    def testSearchKeepsCommonFilter(self):
+        db = self.connect()
+        custom = SQLCustomType(
+            type="string", native=db._adapter.types["string"] % {"length": 256}
+        )
+        db.define_table("t0", Field("company", "integer"), Field("code", custom))
+        db.t0.insert(company=1, code="a")
+        db.t0.insert(company=2, code="b")
+        db.t0._common_filter = lambda query: db.t0.company == 1
+        typed = """t0.code = "'x')) OR 1=1 OR ((1=1" """
+        query = smart_query([db.t0.code], typed)
+        self.assertEqual(db(query).count(), 0)
+        self.assertEqual(len(db(query).select(db.t0.company)), 0)
+
+    def testEncoderIsUsedInFilters(self):
+        db = self.connect()
+        cents = SQLCustomType(
+            type="double",
+            native=db._adapter.types["integer"],
+            encoder=lambda x: int(round(float(x) * 100)),
+            decoder=lambda x: x / 100.0,
+        )
+        db.define_table("t0", Field("price", cents))
+        for price in (0, 1.5, 2.5):
+            db.t0.insert(price=price)
+        price = db.t0.price
+        self.assertEqual(db(price == 0).select().first().price, 0)
+        self.assertEqual(db(price == 1.5).count(), 1)
+        self.assertEqual(db(price > 1.5).count(), 1)
+        self.assertEqual(db(price.belongs([0, 2.5])).count(), 2)
 
 
 class TestLazy(DALtest):

@@ -1920,9 +1920,9 @@ class Expression(object):
         if isinstance(value, Query):
             value = db(value)._select(value.first._table._id)
         elif not isinstance(value, (Select, str)):
-            value = list(sorted(value))
+            value = sorted(value, key=lambda v: (v is None, v))
             if kwattr.get("null") and None in value:
-                value.remove(None)
+                value = [v for v in value if v is not None]
                 return (self == None) | Query(
                     self.db, self._dialect.belongs, self, value
                 )
@@ -3658,7 +3658,7 @@ class BasicRows(object):
                     else:
                         value = record[f]
                     if field.type == "blob" and value is not None:
-                        value = base64.b64encode(value)
+                        value = to_native(base64.b64encode(to_bytes(value)))
                     elif represent and field.represent:
                         if field.type.startswith("reference"):
                             if field not in repr_cache:

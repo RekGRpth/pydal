@@ -31,6 +31,7 @@ from collections import OrderedDict, defaultdict
 from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from numbers import Number
 
 from ._globals import IDENTITY
 from .connection import ConnectionPool
@@ -47,6 +48,7 @@ from .helpers.methods import (
     bar_decode_integer,
     bar_decode_string,
     bar_encode,
+    joins_for_query,
     merge_tablemaps,
     use_common_filters,
     xorify,
@@ -942,15 +944,24 @@ class BaseAdapter(ConnectionPool, metaclass=AdapterMeta):
             new_row["_extra"] = extras
         #: add virtuals
         new_row = self.db.Row(**new_row)
-        for tablename in fields_virtual.keys():
-            for f, v in fields_virtual[tablename][1]:
+        for tablename, (table, virtuals) in fields_virtual.items():
+            methods = fields_lazy[tablename][1]
+            if not virtuals and not methods:
+                continue
+            callback_row = new_row
+            if table._dalname != tablename:
+                # Callbacks refer to the table's original DAL name. Give each
+                # alias its own view without overwriting a joined base row.
+                callback_row = self.db.Row(**new_row)
+                callback_row[table._dalname] = new_row[tablename]
+            for f, v in virtuals:
                 try:
-                    new_row[tablename][f] = v.f(new_row)
+                    new_row[tablename][f] = v.f(callback_row)
                 except (AttributeError, KeyError):
                     pass  # not enough fields to define virtual field
-            for f, v in fields_lazy[tablename][1]:
+            for f, v in methods:
                 try:
-                    new_row[tablename][f] = v.handler(v.f, new_row)
+                    new_row[tablename][f] = v.handler(v.f, callback_row)
                 except (AttributeError, KeyError):
                     pass  # not enough fields to define virtual field
         return new_row
@@ -1404,6 +1415,8 @@ class SQLAdapter(BaseAdapter):
         #: parse tablemap
         tablemap = self.tables(query)
         #: apply common filters if needed
+        join = joins_for_query(query, join)
+        left = joins_for_query(query, left)
         if use_common_filters(query):
             query = self.common_filter(query, list(tablemap.values()))
         #: auto-adjust tables
@@ -2885,11 +2898,20 @@ class SQLRepresenter(BaseRepresenter):
     """
 
     def _custom_type(self, value, field_type):
-        """Render a ``SQLCustomType`` via its ``encoder`` callback."""
-        value = field_type.encoder(value)
-        if value and field_type.type in ("string", "text", "json"):
-            return self.adapter.adapt(value)
-        return value or "NULL"
+        """
+        Render a ``SQLCustomType`` via its ``encoder`` callback.
+
+        Text types are always quoted. For the others, what the encoder built
+        may be SQL, such as ``0x6162``, and is used as is; but a value that
+        it left as it came may be a user's, so it is quoted too.
+        """
+        encoded = field_type.encoder(value)
+        if encoded is None or encoded == "" or encoded == b"":
+            return "NULL"
+        untouched = encoded is value and not isinstance(value, Number)
+        if untouched or field_type.type in ("string", "text", "json"):
+            return self.adapt(encoded)
+        return encoded
 
     @pre()
     def _before_all(self, obj, field_type):
