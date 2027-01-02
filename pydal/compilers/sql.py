@@ -15,6 +15,8 @@ that responsibility into the compiler itself (or a dedicated Renderer).
 from __future__ import annotations
 
 import datetime as _datetime
+import threading
+from contextlib import contextmanager
 from typing import Any, Callable, List, Optional, Tuple
 
 from .. import ast
@@ -155,19 +157,53 @@ class SQLCompiler:
             self.parameterize = parameterize
         if placeholder_style is not None:
             self.placeholder_style = placeholder_style
-        # Per-compile context. ``None`` means inline mode (no binding);
-        # a Ctx instance means we're inside a parameterized compile.
-        self._ctx: Optional[Ctx] = None
-        # Stack of parent-Select tablename scopes — populated when one
-        # SELECT body is recursively compiled inside another (e.g. via
-        # ``belongs(set.subselect(...))``). Lets correlated subqueries
-        # prune outer-scoped tables from their own FROM clause.
-        self._scope_stack: list = []
+        # State of the compile in progress. One compiler is shared by all
+        # the threads that use the adapter, so this must be per thread:
+        # otherwise concurrent queries bind each other's values.
+        self._local = threading.local()
+
+    @property
+    def _ctx(self) -> Optional[Ctx]:
+        """
+        Per-compile context. ``None`` means inline mode (no binding);
+        a Ctx instance means we're inside a parameterized compile.
+        """
+        return getattr(self._local, "ctx", None)
+
+    @_ctx.setter
+    def _ctx(self, ctx: Optional[Ctx]) -> None:
+        self._local.ctx = ctx
+
+    @property
+    def _scope_stack(self) -> list:
+        """
+        Stack of parent-Select tablename scopes — populated when one
+        SELECT body is recursively compiled inside another (e.g. via
+        ``belongs(set.subselect(...))``). Lets correlated subqueries
+        prune outer-scoped tables from their own FROM clause.
+        """
+        if not hasattr(self._local, "scope_stack"):
+            self._local.scope_stack = []
+        return self._local.scope_stack
+
+    @contextmanager
+    def inline(self):
+        """
+        Emit plain SQL, without bound parameters, for the duration of the
+        block and in the current thread only. For callers that embed the
+        result in a larger SQL string, which would lose the parameters.
+        """
+        saved = getattr(self._local, "inline", False)
+        self._local.inline = True
+        try:
+            yield
+        finally:
+            self._local.inline = saved
 
     # ------------------------------------------------------------------ entry
 
     def _begin(self) -> Optional[Ctx]:
-        if not self.parameterize:
+        if not self.parameterize or getattr(self._local, "inline", False):
             return None
         ctx = Ctx(self.placeholder_style)
         self._ctx = ctx
@@ -266,6 +302,21 @@ class SQLCompiler:
                 j for j in n.joins
                 if _effective(j.target) not in parent_scope
             )
+            if not active_sources and not active_joins:
+                # Every table is also in the outer query. There would be
+                # nothing to select from, so this subquery can only mean
+                # its own instance of those tables.
+                active_sources, active_joins = n.sources, n.joins
+            elif not active_sources:
+                # The anchor table was dropped: FROM must start with a
+                # table, and only a cross-joined one can take its place.
+                if active_joins[0].kind != "cross":
+                    raise SyntaxError(
+                        "The subquery joins to a table of the outer query; "
+                        "use correlated=False if it does not depend on it"
+                    )
+                active_sources = (active_joins[0].target,)
+                active_joins = active_joins[1:]
 
         # Push this Select's effective-name scope so nested SELECTs see it.
         my_scope = set(parent_scope)
@@ -464,7 +515,7 @@ class SQLCompiler:
         outer = set()
         for s in n.query.sources:
             if isinstance(s, ast.TableRef):
-                outer.add(s.name)
+                outer.add(s.alias or s.name)
         self._scope_stack.append(frozenset(outer))
         try:
             inner = n.query
@@ -712,12 +763,15 @@ class SQLCompiler:
         # ``(left IN ((SELECT ...)))`` by inlining the SELECT body
         # directly inside the IN parens.
         if len(n.values) == 1 and isinstance(n.values[0], ast.Select):
+            # Visit in SQL order: parameters bind by position.
+            expr = self.visit(n.expr)
             sub = self._compile_select_body(n.values[0])
             if sub.endswith(";"):
                 sub = sub[:-1]
-            return "(%s IN (%s))" % (self.visit(n.expr), sub)
+            return "(%s IN (%s))" % (expr, sub)
+        expr = self.visit(n.expr)
         items = ",".join(self.visit(v) for v in n.values)
-        return "(%s IN (%s))" % (self.visit(n.expr), items)
+        return "(%s IN (%s))" % (expr, items)
 
     # ================================================================== ops
     # Comparisons, logical, arithmetic, ordering, null-predicates.

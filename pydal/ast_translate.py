@@ -153,6 +153,15 @@ def _value_type(node: Any) -> Any:
     return t if isinstance(t, SQLCustomType) else _field_type(node)
 
 
+def _is_dialect_op(op) -> bool:
+    """True for the operations of a dialect, False for other callables."""
+    from .backend_base import Dialect
+
+    return isinstance(op, DialectOp) or isinstance(
+        getattr(op, "__self__", None), Dialect
+    )
+
+
 def _expr_to_ast(expr) -> ast.Node:
     op = expr.op
     f, s = expr.first, expr.second
@@ -163,6 +172,12 @@ def _expr_to_ast(expr) -> ast.Node:
     if isinstance(op, str):
         sql = op[:-1] if op.endswith(";") else op
         return ast.Raw("(%s)" % sql)
+
+    if not _is_dialect_op(op):
+        # A function written by the user. Its name says nothing about the
+        # SQL it makes, even when it matches a built-in such as ``upper``;
+        # only the expander can call it.
+        raise NotImplementedError("custom op %r" % op)
 
     name = getattr(op, "__name__", None)
     if name is None:
@@ -506,7 +521,9 @@ def set_to_select(
         orderby=ast_orderby,
         limit=tuple(limitby) if limitby else None,
         distinct=ast_distinct,
-        for_update=bool(attrs.get("for_update")),
+        for_update=bool(
+            attrs.get("for_update") and db._adapter.can_select_for_update
+        ),
         with_cte=ctes,
         correlated=bool(correlated_flag),
         outer_scope=tuple(attrs.get("outer_scoped") or ()),

@@ -51,6 +51,7 @@ from .helpers.classes import (
     BasicStorage,
     MethodAdder,
     OpRow,
+    RawSQL,
     Reference,
     Serializable,
     SQLCallableList,
@@ -489,17 +490,12 @@ class Table(Serializable, BasicStorage):
 
         fieldnames_set = set()
         reserved = dir(Table) + ["fields"]
-        if db and db._check_reserved:
-            check_reserved_keyword = db.check_reserved_keyword
-        else:
-
-            def check_reserved_keyword(field_name):
-                if field_name in reserved:
-                    raise SyntaxError("field name %s not allowed" % field_name)
-
         for field in fields:
             field_name = field.name
-            check_reserved_keyword(field_name)
+            if db and db._check_reserved:
+                db.check_reserved_keyword(field._raw_rname or field_name)
+            elif field_name in reserved:
+                raise SyntaxError("field name %s not allowed" % field_name)
             if db and db._ignore_field_case:
                 fname_item = field_name.lower()
             else:
@@ -1444,7 +1440,8 @@ class Select(BasicStorage):
 
     def __call__(self):
         adapter = self._db._adapter
-        colnames, sql = self._compile()
+        # executed as is, so values can be bound instead of inlined
+        colnames, sql = self._select_wcols()
         cache = self._attributes.get("cache", None)
         if cache and self._attributes.get("cacheable", False):
             return adapter._cached_select(
@@ -1482,18 +1479,25 @@ class Select(BasicStorage):
             raise SyntaxError("Subselect must be aliased for use in a JOIN")
         return Expression(self._db, self._db._adapter.dialect.on, self, query)
 
+    def _select_wcols(self, outer_scoped=[], cte_collector=None):
+        attributes = self._attributes.copy()
+        attributes["outer_scoped"] = outer_scoped
+        attributes["cte_collector"] = cte_collector
+        attributes.pop("cte", None)
+        return self._db._adapter._select_wcols(
+            self._query, self._qfields, **attributes
+        )
+
     def _compile(self, outer_scoped=[], with_alias=False, cte_collector=None):
+        """
+        Return (colnames, sql), with the values inline in the SQL: callers
+        embed it in the SQL of another query, which drops bound parameters.
+        """
         if not self._correlated:
             outer_scoped = []
         if outer_scoped or not self._sql_cache:
-            adapter = self._db._adapter
-            attributes = self._attributes.copy()
-            attributes["outer_scoped"] = outer_scoped
-            attributes["cte_collector"] = cte_collector
-            attributes.pop("cte", None)
-            colnames, sql = adapter._select_wcols(
-                self._query, self._qfields, **attributes
-            )
+            with self._db._adapter.inline_sql():
+                colnames, sql = self._select_wcols(outer_scoped, cte_collector)
             # Do not cache when the query may depend on external tables
             if not outer_scoped:
                 self._colnames_cache, self._sql_cache = colnames, sql
@@ -1900,10 +1904,13 @@ class Expression(object):
            field.belongs(query)
            field.belongs(set.subselect(field))  # AST-native, recommended
            field.belongs(set.nested_select(field))  # legacy Select object
+           field.belongs(set._select(field))  # SQL text
+           field.belongs(RawSQL("SELECT ..."))  # your own, trusted SQL
 
         Does NOT accept:
 
                field.belongs(1)
+               field.belongs("SELECT ...")  # a plain string may be user input
 
         If the set you want back includes `None` values, you can do::
 
@@ -1919,7 +1926,13 @@ class Expression(object):
             return Query(self.db, self._dialect.belongs, self, value)
         if isinstance(value, Query):
             value = db(value)._select(value.first._table._id)
-        elif not isinstance(value, (Select, str)):
+        elif isinstance(value, str) and not isinstance(value, RawSQL):
+            # It would end up in the query as SQL, unescaped.
+            raise TypeError(
+                "belongs() does not accept a plain string: pass a list of values, "
+                "a subquery, or pydal.RawSQL(...) for SQL that you trust"
+            )
+        elif not isinstance(value, (Select, RawSQL)):
             value = sorted(value, key=lambda v: (v is None, v))
             if kwattr.get("null") and None in value:
                 value = [v for v in value if v is not None]
@@ -2983,12 +2996,7 @@ class Set(Serializable):
         # Both require inline SQL — a ParamSQL would lose its bound
         # params on the first slice. We force inline mode for the
         # duration of this call regardless of the compiler's default.
-        compiler = adapter.compiler
-        saved = None
-        if compiler is not None and getattr(compiler, "parameterize", False):
-            saved = compiler.parameterize
-            compiler.parameterize = False
-        try:
+        with adapter.inline_sql():
             tablenames = adapter.tables(
                 self.query,
                 attributes.get("join", None),
@@ -2997,10 +3005,9 @@ class Set(Serializable):
                 attributes.get("groupby", None),
             )
             fields = adapter.expand_all(fields, tablenames)
-            return adapter._select(self.query, fields, attributes)
-        finally:
-            if saved is not None:
-                compiler.parameterize = saved
+            sql = adapter._select(self.query, fields, attributes)
+            # mark it as SQL, so that ``belongs`` takes it as a subquery
+            return RawSQL(sql) if isinstance(sql, str) else sql
 
     def subselect(self, *fields, **attributes):
         """Build an AST-native subquery (the recommended new way).

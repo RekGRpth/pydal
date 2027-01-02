@@ -7,6 +7,7 @@ if IS_NOSQL:
 else:
     from .sql import *
     from .indexes import *
+    from .issues import *
 
 # Backend-agnostic suites.
 from .ast_advanced import *
@@ -33,6 +34,7 @@ from .restapi import *
 from .scheduler import *
 from .json_options import *
 from .smart_query import *
+from .subqueries import *
 from .tags import *
 from .validation import *
 from .validators import *

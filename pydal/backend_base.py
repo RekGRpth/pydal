@@ -22,6 +22,7 @@ Per-backend code lives in ``pydal.backends.<name>``; each backend file imports
 from this module and registers its concrete classes with the four dispatchers.
 """
 
+import dataclasses
 import json
 import re
 import sys
@@ -33,6 +34,7 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from numbers import Number
 
+from . import ast
 from ._globals import IDENTITY
 from .connection import ConnectionPool
 from .exceptions import NotOnNOSQLError
@@ -727,6 +729,15 @@ class BaseAdapter(ConnectionPool, metaclass=AdapterMeta):
         except (ImportError, ValueError):
             self.compiler = None
 
+    @contextmanager
+    def inline_sql(self):
+        """Within the block, this thread generates SQL without bound parameters."""
+        if self.compiler is None:
+            yield
+        else:
+            with self.compiler.inline():
+                yield
+
     def _initialize_(self):
         self._find_work_folder()
 
@@ -790,6 +801,11 @@ class BaseAdapter(ConnectionPool, metaclass=AdapterMeta):
             elif isinstance(query, (Expression, Query)):
                 tmp = [x for x in (query.first, query.second) if x is not None]
                 tables = merge_tablemaps(tables, self.tables(*tmp))
+            elif isinstance(query, (list, tuple)):
+                # the arguments of coalesce(), st_dwithin(), case(), ...
+                tmp = [x for x in query if isinstance(x, (Expression, list, tuple))]
+                if tmp:
+                    tables = merge_tablemaps(tables, self.tables(*tmp))
         return tables
 
     def get_table(self, *queries):
@@ -1158,6 +1174,8 @@ class SQLAdapter(BaseAdapter):
                 rv = "(%s)" % op
             else:
                 rv = op()
+        elif isinstance(expression, ast.Node):
+            rv = self._expand_ast(expression, query_env)
         elif field_type:
             rv = self.represent(expression, field_type)
         elif isinstance(expression, (list, tuple)):
@@ -1167,6 +1185,18 @@ class SQLAdapter(BaseAdapter):
         else:
             rv = expression
         return str(rv)
+
+    def _expand_ast(self, node, query_env):
+        """Plain SQL of an AST node, such as the result of ``subselect()``."""
+        if self.compiler is None:
+            raise NotImplementedError("%s has no SQL compiler" % type(self).__name__)
+        if not isinstance(node, ast.Select):
+            with self.compiler.inline():
+                return self.compiler.compile_expression(node)
+        scope = tuple(query_env.get("current_scope", ()))
+        node = dataclasses.replace(node, outer_scope=node.outer_scope + scope)
+        with self.compiler.inline():
+            return "(%s)" % self.compiler.compile_select(node)[:-1]
 
     def _expand_for_index(
         self, expression, field_type=None, colnames=False, query_env={}
@@ -1422,9 +1452,12 @@ class SQLAdapter(BaseAdapter):
         #: auto-adjust tables
         tablemap = merge_tablemaps(tablemap, self.tables(*fields))
         #: remove outer scoped tables if needed
-        for item in outer_scoped:
-            # FIXME: check for name conflicts
-            tablemap.pop(item, None)
+        # FIXME: check for name conflicts
+        scoped = {k: v for k, v in tablemap.items() if k not in outer_scoped}
+        if scoped or join or left:
+            tablemap = scoped
+        # else all tables are also in the outer query: as in the compiler,
+        # the subquery means its own instance of them
         if len(tablemap) < 1:
             raise SyntaxError("Set: no tables selected")
 
@@ -2196,12 +2229,14 @@ class SQLDialect(CommonDialect):
         ftype = first.type
         first = self.expand(first, query_env=query_env)
         if isinstance(second, str):
-            return "(%s IN (%s))" % (first, second[:-1])
+            return "(%s IN (%s))" % (first, second[:-1] if second[-1:] == ";" else second)
         elif isinstance(second, Select):
             if len(second._qfields) != 1:
                 raise ValueError("Subquery in belongs() must select exactly 1 column")
             sub = second._compile(query_env.get("current_scope", []))[1][:-1]
             return "(%s IN (%s))" % (first, sub)
+        elif isinstance(second, ast.Select):
+            return "(%s IN %s)" % (first, self.expand(second, query_env=query_env))
         if not second:
             return "(1=0)"
         items = ",".join(
@@ -2919,6 +2954,9 @@ class SQLRepresenter(BaseRepresenter):
             return self._custom_type(obj, field_type)
         if obj == "" and not field_type[:2] in ("st", "te", "js", "pa", "up"):
             return "NULL"
+        if obj is None:
+            # NULL for every type, rendered by ``_none``
+            return None
         r = self.exceptions(obj, field_type)
         return r
 
